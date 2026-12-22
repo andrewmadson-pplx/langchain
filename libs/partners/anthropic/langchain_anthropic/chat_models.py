@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-import datetime
+import datetime as dt
 import hashlib
 import json
 import re
@@ -53,12 +53,6 @@ from langchain_core.messages.ai import (
     UsageMetadata,
 )
 from langchain_core.messages.tool import tool_call_chunk as create_tool_call_chunk
-from langchain_core.output_parsers import (
-    JsonOutputKeyToolsParser,
-    JsonOutputParser,
-    PydanticOutputParser,
-    PydanticToolsParser,
-)
 from langchain_core.output_parsers.base import OutputParserLike
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from langchain_core.runnables import Runnable, RunnableMap, RunnablePassthrough
@@ -70,6 +64,7 @@ from langchain_core.utils._gateway import (
     _gateway_headers,
     _langsmith_gateway_active,
     _parse_gateway_metadata,
+    _resolve_gateway_base_url,
     _with_gateway_headers,
 )
 from langchain_core.utils.function_calling import (
@@ -84,6 +79,7 @@ from pydantic import (
     Field,
     PrivateAttr,
     SecretStr,
+    field_validator,
     model_validator,
 )
 from typing_extensions import TypedDict
@@ -101,8 +97,21 @@ from langchain_anthropic._sdk_compat import (
     _aparse,
     _route_unsupported_sampling_params,
 )
+from langchain_anthropic._stream_timeout import (
+    _astream_with_chunk_timeout,
+    _await_stream_open,
+    _default_stream_chunk_timeout,
+    _track_sse_activity,
+    _validate_stream_chunk_timeout,
+)
 from langchain_anthropic.data._profiles import _PROFILES
-from langchain_anthropic.output_parsers import extract_tool_calls
+from langchain_anthropic.output_parsers import (
+    _JsonOutputKeyToolsParser,
+    _JsonOutputParser,
+    _PydanticOutputParser,
+    _PydanticToolsParser,
+    extract_tool_calls,
+)
 
 _message_type_lookups = {
     "human": "user",
@@ -114,6 +123,7 @@ _message_type_lookups = {
 _MODEL_PROFILES = cast(ModelProfileRegistry, _PROFILES)
 
 _USER_AGENT: Final[str] = f"langchain-anthropic/{__version__}"
+_ANTHROPIC_API_URL: Final[str] = "https://api.anthropic.com"
 
 
 def _add_gateway_metadata(generation_info: dict[str, Any], raw_response: Any) -> None:
@@ -1186,7 +1196,25 @@ def _supports_forced_tool_choice(model: str) -> bool:
             "claude-fable-5-2",
             "claude-mythos-5-2",
             "claude-opus-5-5",
+            "claude-opus-5-6",
             "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
+        )
+    )
+
+
+def _has_always_on_thinking(model: str) -> bool:
+    """Return whether the model always thinks and rejects sampling parameters.
+
+    These models reject `thinking={"type": "disabled"}` at every effort level and
+    return thinking blocks on every response, even when `thinking` is omitted.
+    """
+    return model.startswith(
+        (
+            "claude-fable-5",
+            "claude-mythos-5-2",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
         )
     )
 
@@ -1293,10 +1321,11 @@ def _raise_if_authentication_error(e: TypeError) -> None:
         msg = (
             "Anthropic authentication failed: no API key or authorization "
             "credentials were provided. Set the ANTHROPIC_API_KEY environment "
-            "variable, pass api_key=... to ChatAnthropic, or provide "
-            'credentials via default_headers={"Authorization": ...}. If you '
-            "are routing through the LangSmith gateway, set LANGSMITH_GATEWAY "
-            "and LANGSMITH_GATEWAY_API_KEY."
+            "variable, pass api_key=..., auth_token=..., or credentials=... to "
+            "ChatAnthropic, or configure the anthropic SDK's own credential "
+            "resolution (a profile, or the workload identity federation "
+            "environment variables). If you are routing through the LangSmith "
+            "gateway, set LANGSMITH_GATEWAY and LANGSMITH_GATEWAY_API_KEY."
         )
         raise TypeError(msg) from e
 
@@ -1366,8 +1395,8 @@ class ChatAnthropic(BaseChatModel):
         from langchain_anthropic import ChatAnthropic
 
         model = ChatAnthropic(
-            model="claude-sonnet-4-5-20250929",
-            # temperature=,
+            model="claude-sonnet-5-5",
+            # reasoning_effort=,
             # max_tokens=,
             # timeout=,
             # max_retries=,
@@ -1466,8 +1495,15 @@ class ChatAnthropic(BaseChatModel):
     top_p: float | None = None
     """Total probability mass of tokens to consider at each step."""
 
-    default_request_timeout: float | None = Field(None, alias="timeout")
-    """Timeout for requests to Claude API."""
+    default_request_timeout: float | anthropic.Timeout | None = Field(
+        None, alias="timeout"
+    )
+    """Timeout for requests to Claude API, in seconds or as an `anthropic.Timeout`.
+
+    `None` (the default) means no timeout. When left unset and `http_client` /
+    `http_async_client` is passed with its own non-default timeout, that client's
+    timeout applies. Values `<= 0` are ignored, leaving the SDK default (10 minutes).
+    """
 
     # sdk default = 2: https://github.com/anthropics/anthropic-sdk-python?tab=readme-ov-file#retries
     max_retries: int = 2
@@ -1490,6 +1526,34 @@ class ChatAnthropic(BaseChatModel):
 
     If `LANGSMITH_GATEWAY` is enabled and the base URL points at the gateway,
     `LANGSMITH_GATEWAY_API_KEY` is used instead.
+    """
+
+    anthropic_auth_token: SecretStr | None = Field(default=None, alias="auth_token")
+    """Bearer token, forwarded to the anthropic client as `auth_token`.
+
+    For deployments that authenticate with an `Authorization: Bearer`
+    credential instead of an API key. Not read from the environment here: when
+    no explicit credential is configured on this model, the anthropic SDK's own
+    resolution reads `ANTHROPIC_AUTH_TOKEN` (see `credentials`).
+    """
+
+    credentials: Any | None = Field(default=None, exclude=True)
+    """An anthropic SDK credentials provider (`anthropic.lib.credentials`
+    `AccessTokenProvider`), forwarded verbatim to the client.
+
+    Enables authentication modes where no static API key exists, such as
+    workload identity federation, where the provider mints short-lived access
+    tokens on demand.
+
+    When none of `api_key`, `auth_token`, or `credentials` is set, client
+    construction defers to the anthropic SDK's own credential resolution:
+    `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` environment variables,
+    profiles, and workload identity federation environment variables. If a
+    static credential is supplied alongside a provider, the SDK logs a warning
+    and the static credential wins.
+
+    Not serialized: a model saved with `dumpd` or `dumps` and loaded again has
+    no provider, so pass `credentials` again after loading.
     """
 
     anthropic_proxy: str | None = Field(
@@ -1577,6 +1641,9 @@ class ChatAnthropic(BaseChatModel):
     _langsmith_gateway_headers: dict[str, str] | None = PrivateAttr(default=None)
     """Headers from `langsmith_gateway`, sent by the client but never serialized."""
 
+    _base_url_from_gateway: bool = PrivateAttr(default=False)
+    """Whether the base URL was set by the LangSmith gateway at construction."""
+
     betas: list[str] | None = None
     """List of beta features to enable. If specified, invocations will be routed
     through `client.beta.messages.create`.
@@ -1600,6 +1667,22 @@ class ChatAnthropic(BaseChatModel):
 
     If `True`, additional message chunks will be generated during the stream including
     usage metadata.
+    """
+
+    stream_chunk_timeout: float | None = Field(
+        default_factory=_default_stream_chunk_timeout, exclude=True
+    )
+    """Deadline in seconds for opening an async stream or waiting for an event.
+
+    The opening deadline includes SDK retries and backoff. Once open, the timer
+    runs only while waiting for the next event. Keepalive pings reset it so Claude
+    can keep thinking without sending text.
+
+    Defaults to 120 seconds. Set `LANGCHAIN_ANTHROPIC_STREAM_CHUNK_TIMEOUT_S`
+    to override the default or use `None` or `0` to disable the timeout. Negative
+    values fall back to the default with a warning. If the deadline expires,
+    raises `StreamChunkTimeoutError` and logs a warning. Sync streaming and
+    non-streaming calls are unchanged.
     """
 
     thinking: dict[str, Any] | None = Field(default=None)
@@ -1754,11 +1837,35 @@ class ChatAnthropic(BaseChatModel):
         """Whether requests are routed through the LangSmith gateway."""
         return self.anthropic_api_key.get_secret_value().startswith("lsv2_")
 
+    def _requires_finish_signal(self) -> bool:
+        """Require a finish signal by default only on Anthropic's own API.
+
+        The Claude API always ends a complete stream with a `message_delta`
+        event that carries a `stop_reason`. Servers behind a custom `base_url`,
+        a custom SDK client or a subclass with its own client may not.
+        """
+        if self.require_finish_signal is not None:
+            return self.require_finish_signal
+        return self._uses_anthropic_api()
+
+    def _uses_anthropic_api(self) -> bool:
+        """Whether requests go to Anthropic's own API, directly or via the gateway."""
+        if self.client is not None or self.async_client is not None:
+            return False
+        if any(
+            getattr(type(self), name) is not getattr(ChatAnthropic, name)
+            for name in ("_client", "_async_client", "_client_params")
+        ):
+            return False
+        url = (self.anthropic_api_url or _ANTHROPIC_API_URL).rstrip("/")
+        return url == _ANTHROPIC_API_URL or self._base_url_from_gateway
+
     @property
     def lc_secrets(self) -> dict[str, str]:
         """Return a mapping of secret keys to environment variables."""
         return {
             "anthropic_api_key": "ANTHROPIC_API_KEY",
+            "anthropic_auth_token": "ANTHROPIC_AUTH_TOKEN",
             "mcp_servers": "ANTHROPIC_MCP_SERVERS",
         }
 
@@ -1791,7 +1898,11 @@ class ChatAnthropic(BaseChatModel):
             "model_kwargs": self.model_kwargs,
             "streaming": self.streaming,
             "max_retries": self.max_retries,
-            "default_request_timeout": self.default_request_timeout,
+            "default_request_timeout": (
+                self.default_request_timeout.as_dict()
+                if isinstance(self.default_request_timeout, anthropic.Timeout)
+                else self.default_request_timeout
+            ),
             "thinking": self.thinking,
             "output_config": output_config or self.output_config,
         }
@@ -1826,6 +1937,12 @@ class ChatAnthropic(BaseChatModel):
                 "max_output_tokens", _FALLBACK_MAX_OUTPUT_TOKENS
             )
         return values
+
+    @field_validator("stream_chunk_timeout", mode="after")
+    @classmethod
+    def _check_stream_chunk_timeout(cls, value: float | None) -> float | None:
+        """Fall back to the default for negative values instead of disabling."""
+        return _validate_stream_chunk_timeout(value)
 
     @model_validator(mode="before")
     @classmethod
@@ -1870,9 +1987,13 @@ class ChatAnthropic(BaseChatModel):
 
     @model_validator(mode="after")
     def _set_langsmith_gateway_headers(self) -> Self:
-        """Keep `langsmith_gateway` headers for the lazily built clients."""
+        """Keep `langsmith_gateway` settings for the lazily built clients."""
         if self._langsmith_gateway_headers is None:
             self._langsmith_gateway_headers = _gateway_headers()
+        gateway_url = _resolve_gateway_base_url("anthropic")
+        self._base_url_from_gateway = gateway_url is not None and (
+            (self.anthropic_api_url or "").rstrip("/") == gateway_url.rstrip("/")
+        )
         return self
 
     @model_validator(mode="before")
@@ -1898,15 +2019,12 @@ class ChatAnthropic(BaseChatModel):
                 provider_path="anthropic",
                 base_url_env=["ANTHROPIC_API_URL", "ANTHROPIC_BASE_URL"],
                 api_key_env="ANTHROPIC_API_KEY",
-                default_base_url="https://api.anthropic.com",
+                default_base_url=_ANTHROPIC_API_URL,
             )
         return values
 
     def _resolve_model_profile(self) -> ModelProfile | None:
-        profile = _get_default_model_profile(self.model) or None
-        if profile is not None and self.betas and "context-1m-2025-08-07" in self.betas:
-            profile["max_input_tokens"] = 1_000_000
-        return profile
+        return _get_default_model_profile(self.model) or None
 
     @cached_property
     def _client_params(self) -> dict[str, Any]:
@@ -1925,18 +2043,48 @@ class ChatAnthropic(BaseChatModel):
         )
 
         client_params: dict[str, Any] = {
-            "api_key": self.anthropic_api_key.get_secret_value(),
             "base_url": self.anthropic_api_url,
             "max_retries": self.max_retries,
             "default_headers": default_headers,
         }
+        # Forward credentials only when set. An unset api_key must not reach
+        # the client as an empty string: the SDK treats any non-None credential
+        # argument as explicit, which disables its own resolution (environment
+        # variables, profiles, workload identity federation) and shadows a
+        # `credentials` provider.
+        if api_key := self.anthropic_api_key.get_secret_value():
+            client_params["api_key"] = api_key
+        if self.anthropic_auth_token is not None:
+            client_params["auth_token"] = self.anthropic_auth_token.get_secret_value()
+        if self.credentials is not None:
+            client_params["credentials"] = self.credentials
         # value <= 0 indicates the param should be ignored. None is a meaningful value
         # for Anthropic client and treated differently than not specifying the param at
         # all.
-        if self.default_request_timeout is None or self.default_request_timeout > 0:
-            client_params["timeout"] = self.default_request_timeout
+        timeout = self.default_request_timeout
+        if isinstance(timeout, anthropic.Timeout) or timeout is None or timeout > 0:
+            client_params["timeout"] = timeout
 
         return client_params
+
+    def _custom_http_client_params(self, http_client: Any) -> dict[str, Any]:
+        """Client params for a user-supplied http client.
+
+        With `timeout` unset, defer to the custom client's own timeout rather than
+        overriding it with `None`. Only when that timeout is non-default, though: the
+        SDK maps httpx's default to its own `DEFAULT_TIMEOUT`, which turns on its
+        "streaming is required" guard for large `max_tokens` on non-streaming calls.
+        """
+        client_params = self._client_params
+        if "default_request_timeout" in self.model_fields_set:
+            return client_params
+        client_timeout = getattr(http_client, "timeout", None)
+        if client_timeout is None or client_timeout in (
+            anthropic.Timeout(5.0),  # httpx's default
+            anthropic.DEFAULT_TIMEOUT,
+        ):
+            return client_params
+        return {k: v for k, v in client_params.items() if k != "timeout"}
 
     @cached_property
     def _client(self) -> anthropic.Client:
@@ -1944,7 +2092,10 @@ class ChatAnthropic(BaseChatModel):
             return self.client
         client_params = self._client_params
         if self.http_client is not None:
-            return anthropic.Client(**client_params, http_client=self.http_client)
+            return anthropic.Client(
+                **self._custom_http_client_params(self.http_client),
+                http_client=self.http_client,
+            )
         http_client_params = {"base_url": client_params["base_url"]}
         if "timeout" in client_params:
             http_client_params["timeout"] = client_params["timeout"]
@@ -1964,7 +2115,8 @@ class ChatAnthropic(BaseChatModel):
         client_params = self._client_params
         if self.http_async_client is not None:
             return anthropic.AsyncClient(
-                **client_params, http_client=self.http_async_client
+                **self._custom_http_client_params(self.http_async_client),
+                http_client=self.http_async_client,
             )
         http_client_params = {"base_url": client_params["base_url"]}
         if "timeout" in client_params:
@@ -1997,9 +2149,9 @@ class ChatAnthropic(BaseChatModel):
         if effort:
             output_config["effort"] = effort
 
-        is_fable_model = self.model.startswith(("claude-fable-5", "claude-mythos-5-2"))
+        is_always_thinking = _has_always_on_thinking(self.model)
         is_sonnet_55 = self.model.startswith("claude-sonnet-5-5")
-        if is_fable_model or is_sonnet_55:
+        if is_always_thinking or is_sonnet_55:
             top_k = request_config.get("top_k", self.top_k)
             top_p = request_config.get("top_p", self.top_p)
             temperature = request_config.get("temperature", self.temperature)
@@ -2025,7 +2177,11 @@ class ChatAnthropic(BaseChatModel):
                 raise ValueError(msg)
 
         if (
-            (self.model.startswith("claude-opus-5") or is_fable_model or is_sonnet_55)
+            (
+                self.model.startswith("claude-opus-5")
+                or is_always_thinking
+                or is_sonnet_55
+            )
             and isinstance(thinking, Mapping)
             and thinking.get("type") == "enabled"
         ):
@@ -2150,7 +2306,7 @@ class ChatAnthropic(BaseChatModel):
             payload["thinking"] = self.thinking
         if self.inference_geo is not None:
             payload["inference_geo"] = self.inference_geo
-        if self.model.startswith(("claude-fable-5", "claude-mythos-5-2")):
+        if _has_always_on_thinking(self.model):
             payload.pop("temperature", None)
             payload.pop("top_k", None)
             payload.pop("top_p", None)
@@ -2417,7 +2573,7 @@ class ChatAnthropic(BaseChatModel):
                 not _tools_in_params(payload)
                 and not _documents_in_params(payload)
                 and not _thinking_in_params(payload)
-                and not self.model.startswith(("claude-fable-5", "claude-mythos-5-2"))
+                and not _has_always_on_thinking(self.model)
                 and not _compact_in_params(payload)
             )
             block_start_event = None
@@ -2459,16 +2615,27 @@ class ChatAnthropic(BaseChatModel):
         kwargs["stream"] = True
         payload = self._get_request_payload(messages, stop=stop, **kwargs)
         try:
-            raw_response = await self._acreate(payload)
+            raw_response = await _await_stream_open(
+                self._acreate(payload),
+                self.stream_chunk_timeout,
+                model_name=self.model,
+            )
             base_generation_info: dict[str, Any] = {}
             if self._uses_gateway:
                 _add_gateway_metadata(base_generation_info, raw_response)
             stream = await _aparse(raw_response)
+            if self.stream_chunk_timeout:
+                stream = _astream_with_chunk_timeout(
+                    stream,
+                    self.stream_chunk_timeout,
+                    model_name=self.model,
+                    last_activity=_track_sse_activity(stream),
+                )
             coerce_content_to_string = (
                 not _tools_in_params(payload)
                 and not _documents_in_params(payload)
                 and not _thinking_in_params(payload)
-                and not self.model.startswith(("claude-fable-5", "claude-mythos-5-2"))
+                and not _has_always_on_thinking(self.model)
                 and not _compact_in_params(payload)
             )
             block_start_event = None
@@ -2531,7 +2698,7 @@ class ChatAnthropic(BaseChatModel):
         """
         message_chunk: AIMessageChunk | None = None
         # Reference: Anthropic SDK streaming implementation
-        # https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/lib/streaming/_messages.py  # noqa: E501
+        # https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/lib/streaming/_messages.py
         if event.type == "message_start" and stream_usage:
             # Capture model name, but don't include usage_metadata yet
             # as it will be properly reported in message_delta with complete info
@@ -2764,7 +2931,7 @@ class ChatAnthropic(BaseChatModel):
             (container := llm_output.get("container"))
             and isinstance(container, dict)
             and (expires_at := container.get("expires_at"))
-            and isinstance(expires_at, datetime.datetime)
+            and isinstance(expires_at, dt.datetime)
         ):
             # TODO: dump all `data` with `mode="json"`
             llm_output["container"]["expires_at"] = expires_at.isoformat()
@@ -2872,8 +3039,13 @@ class ChatAnthropic(BaseChatModel):
         )
 
         def _raise_if_no_tool_calls(message: AIMessage) -> AIMessage:
-            refused = message.response_metadata.get("stop_reason") == "refusal"
-            if not message.tool_calls and not refused:
+            # Refusals and schema enforcement failures are reported by the
+            # parser step, which also keeps `include_raw` from raising.
+            stop_reason = message.response_metadata.get("stop_reason")
+            if not message.tool_calls and stop_reason not in (
+                "refusal",
+                "schema_enforcement_failed",
+            ):
                 raise OutputParserException(thinking_admonition)
             return message
 
@@ -2937,17 +3109,17 @@ class ChatAnthropic(BaseChatModel):
                 product: str = Field(..., description="The product to look up.")
 
 
-            model = ChatAnthropic(model="claude-sonnet-4-5-20250929", temperature=0)
+            model = ChatAnthropic(model="claude-sonnet-5-5")
             model_with_tools = model.bind_tools([GetWeather, GetPrice])
             model_with_tools.invoke(
                 "What is the weather like in San Francisco",
             )
             # -> AIMessage(
             #     content=[
-            #         {'text': '<thinking>\nBased on the user\'s question, the relevant function to call is GetWeather, which requires the "location" parameter.\n\nThe user has directly specified the location as "San Francisco". Since San Francisco is a well known city, I can reasonably infer they mean San Francisco, CA without needing the state specified.\n\nAll the required parameters are provided, so I can proceed with the API call.\n</thinking>', 'type': 'text'},
-            #         {'text': None, 'type': 'tool_use', 'id': 'toolu_01SCgExKzQ7eqSkMHfygvYuu', 'name': 'GetWeather', 'input': {'location': 'San Francisco, CA'}}
+            #         {'type': 'thinking', 'thinking': '', 'signature': '...'},
+            #         {'type': 'tool_use', 'id': 'toolu_01SCgExKzQ7eqSkMHfygvYuu', 'name': 'GetWeather', 'input': {'location': 'San Francisco, CA'}}
             #     ],
-            #     response_metadata={'id': 'msg_01GM3zQtoFv8jGQMW7abLnhi', 'model': 'claude-sonnet-4-5-20250929', 'stop_reason': 'tool_use', 'stop_sequence': None, 'usage': {'input_tokens': 487, 'output_tokens': 145}},
+            #     response_metadata={'id': 'msg_01GM3zQtoFv8jGQMW7abLnhi', 'model': 'claude-sonnet-5-5', 'stop_reason': 'tool_use', 'stop_sequence': None, 'usage': {'input_tokens': 487, 'output_tokens': 145}},
             #     id='run-87b1331e-9251-4a68-acef-f0a018b639cc-0'
             # )
             ```
@@ -3130,12 +3302,24 @@ class ChatAnthropic(BaseChatModel):
 
                 If the model refuses, `ModelRefusalError` is raised, or returned as
                 `'parsing_error'` when `include_raw` is `True`.
+
+                If the API stops with `stop_reason='schema_enforcement_failed'`,
+                `OutputParserException` is raised, or returned as
+                `'parsing_error'` when `include_raw` is `True`. Retrying the
+                request can succeed.
+
+                !!! warning "Streamed values are unverified until the stream ends"
+
+                    The stop reason arrives on the last chunk, so `stream` and
+                    `astream` can yield partial or complete objects before
+                    raising. Wait for the stream to finish before acting on what
+                    it yielded, or use `invoke` / `ainvoke`.
             method: The structured output method to use. Options are:
 
                 - `'function_calling'` (default): Use forced tool calling to get
                     structured output. When `thinking` is enabled, or on models
-                    that don't support forced tool use (Claude Opus 5.5, Claude
-                    Fable 5.1, Claude Sonnet 5.5), the tool call isn't forced,
+                    that don't support forced tool use (such as Claude Opus 5.6,
+                    Claude Sonnet 5.6 and Claude Fable 5.2), the tool call isn't forced,
                     and a missing tool call raises `OutputParserException`
                     (`ModelRefusalError` if the model refused).
                 - `'json_schema'`: Use Claude's dedicated
@@ -3164,7 +3348,7 @@ class ChatAnthropic(BaseChatModel):
             from langchain_anthropic import ChatAnthropic
             from pydantic import BaseModel, Field
 
-            model = ChatAnthropic(model="claude-sonnet-4-5")
+            model = ChatAnthropic(model="claude-sonnet-5-5")
 
             class Movie(BaseModel):
                 \"\"\"A movie with details.\"\"\"
@@ -3212,12 +3396,12 @@ class ChatAnthropic(BaseChatModel):
                 )
 
             if isinstance(schema, type) and is_basemodel_subclass(schema):
-                output_parser: OutputParserLike = PydanticToolsParser(
+                output_parser: OutputParserLike = _PydanticToolsParser(
                     tools=[schema],
                     first_tool_only=True,
                 )
             else:
-                output_parser = JsonOutputKeyToolsParser(
+                output_parser = _JsonOutputKeyToolsParser(
                     key_name=tool_name,
                     first_tool_only=True,
                 )
@@ -3232,9 +3416,9 @@ class ChatAnthropic(BaseChatModel):
                 },
             )
             if isinstance(schema, type) and is_basemodel_subclass(schema):
-                output_parser = PydanticOutputParser(pydantic_object=schema)
+                output_parser = _PydanticOutputParser(pydantic_object=schema)
             else:
-                output_parser = JsonOutputParser()
+                output_parser = _JsonOutputParser()
         else:
             error_message = (
                 f"Unrecognized structured output method '{method}'. "
@@ -3278,7 +3462,7 @@ class ChatAnthropic(BaseChatModel):
             from langchain_anthropic import ChatAnthropic
             from langchain_core.messages import HumanMessage, SystemMessage
 
-            model = ChatAnthropic(model="claude-sonnet-4-5-20250929")
+            model = ChatAnthropic(model="claude-sonnet-5-5")
 
             messages = [
                 SystemMessage(content="You are a scientist"),
@@ -3298,7 +3482,7 @@ class ChatAnthropic(BaseChatModel):
             from langchain_core.messages import HumanMessage
             from langchain_core.tools import tool
 
-            model = ChatAnthropic(model="claude-sonnet-4-5-20250929")
+            model = ChatAnthropic(model="claude-sonnet-5-5")
 
             @tool(parse_docstring=True)
             def get_weather(location: str) -> str:
