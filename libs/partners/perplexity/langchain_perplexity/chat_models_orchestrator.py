@@ -29,6 +29,7 @@ _RESPONSES_ONLY_PAYLOAD_KEYS = (
     "reasoning",
     "text",
     "truncation",
+    "use_responses_api",
 )
 
 

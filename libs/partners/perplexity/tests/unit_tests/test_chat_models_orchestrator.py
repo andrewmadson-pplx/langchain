@@ -204,8 +204,15 @@ def test_always_uses_chat_completions() -> None:
 @pytest.mark.parametrize("key", ["reasoning", "include", "previous_response_id"])
 def test_responses_api_call_kwargs_raise(key: str) -> None:
     model = ChatPerplexityOrchestrator(api_key="test")
+    kwargs: dict[str, Any] = {key: {"effort": "high"}}
     with pytest.raises(ValueError, match="Chat Completions only"):
-        model._get_request_payload("Hello", **{key: {"effort": "high"}})
+        model._get_request_payload("Hello", **kwargs)
+
+
+def test_use_responses_api_call_kwarg_raises() -> None:
+    model = ChatPerplexityOrchestrator(api_key="test")
+    with pytest.raises(ValueError, match="Chat Completions only"):
+        model._get_request_payload("Hello", use_responses_api=True)
 
 
 def test_responses_api_model_kwargs_raise() -> None:
