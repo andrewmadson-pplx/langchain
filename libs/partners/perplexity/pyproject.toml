@@ -24,6 +24,7 @@ version = "1.5.0"
 requires-python = ">=3.11.0,<4.0.0"
 dependencies = [
     "langchain-core>=1.6.12,<2.0.0",
+    "langchain-openai>=1.7.2,<2.0.0",
     "perplexityai>=0.34.1",
 ]
 
@@ -66,6 +67,7 @@ typing = [
 constraint-dependencies = ["pygments>=2.20.0"]  # CVE-2026-4539
 
 [tool.uv.sources]
+langchain-openai = { path = "../openai", editable = true }
 langchain-core = { path = "../../core", editable = true }
 langchain-tests = { path = "../../standard-tests", editable = true }
 
