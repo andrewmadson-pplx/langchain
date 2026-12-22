@@ -14,10 +14,22 @@ from langchain_perplexity.chat_models import _get_default_model_profile
 
 if TYPE_CHECKING:
     from langchain_core.language_models import ModelProfile
-    from langchain_core.language_models.chat_models import LangSmithParams
+    from langchain_core.language_models.chat_models import (
+        LangSmithParams,
+        LanguageModelInput,
+    )
 
 DEFAULT_API_BASE = "https://api.perplexity.ai/orchestrator/v1"
 DEFAULT_MODEL = "perplexity/glm-5.3"
+
+_RESPONSES_ONLY_PAYLOAD_KEYS = (
+    "context_management",
+    "include",
+    "previous_response_id",
+    "reasoning",
+    "text",
+    "truncation",
+)
 
 
 class ChatPerplexityOrchestrator(BaseChatOpenAI):  # type: ignore[override]
@@ -118,6 +130,10 @@ class ChatPerplexityOrchestrator(BaseChatOpenAI):  # type: ignore[override]
         ai_msg = model.invoke(messages)
         ai_msg.usage_metadata
         ```
+
+    This class always uses Chat Completions. Options that exist only on the
+    OpenAI Responses API, such as `use_responses_api=True` or `reasoning`, raise
+    `ValueError`. Use `reasoning_effort` to set the reasoning effort.
     """
 
     model_name: str = Field(default=DEFAULT_MODEL, alias="model")
@@ -173,6 +189,43 @@ class ChatPerplexityOrchestrator(BaseChatOpenAI):  # type: ignore[override]
         return self
 
     @model_validator(mode="after")
+    def _reject_responses_api_options(self) -> Self:
+        """Reject options that only exist on the OpenAI Responses API."""
+        if self.use_responses_api:
+            msg = (
+                "`ChatPerplexityOrchestrator` uses Chat Completions only. "
+                "Remove `use_responses_api=True`."
+            )
+            raise ValueError(msg)
+        if self.output_version == "responses/v1":
+            msg = (
+                "`ChatPerplexityOrchestrator` uses Chat Completions only. "
+                "`output_version='responses/v1'` is not supported."
+            )
+            raise ValueError(msg)
+        if self.use_previous_response_id:
+            msg = (
+                "`ChatPerplexityOrchestrator` uses Chat Completions only. "
+                "Remove `use_previous_response_id=True`."
+            )
+            raise ValueError(msg)
+        options = {
+            "reasoning": self.reasoning,
+            "include": self.include,
+            "truncation": self.truncation,
+            "context_management": self.context_management,
+        }
+        unsupported = sorted(name for name, value in options.items() if value)
+        if unsupported:
+            msg = (
+                "`ChatPerplexityOrchestrator` uses Chat Completions only. These "
+                f"options exist only on the Responses API: {unsupported}. Use "
+                "`reasoning_effort` to set the reasoning effort."
+            )
+            raise ValueError(msg)
+        return self
+
+    @model_validator(mode="after")
     def validate_environment(self) -> Self:
         """Validate client params and build the OpenAI clients."""
         if self.n is not None and self.n < 1:
@@ -217,6 +270,28 @@ class ChatPerplexityOrchestrator(BaseChatOpenAI):  # type: ignore[override]
             self.stream_usage = True
 
         return self
+
+    def _use_responses_api(self, payload: dict) -> bool:
+        """Always use Chat Completions."""
+        return False
+
+    def _get_request_payload(
+        self,
+        input_: LanguageModelInput,
+        *,
+        stop: list[str] | None = None,
+        **kwargs: Any,
+    ) -> dict:
+        requested = {**self.model_kwargs, **kwargs}
+        unsupported = sorted(set(_RESPONSES_ONLY_PAYLOAD_KEYS).intersection(requested))
+        if unsupported:
+            msg = (
+                "`ChatPerplexityOrchestrator` uses Chat Completions only. These "
+                f"options exist only on the Responses API: {unsupported}. Use "
+                "`reasoning_effort` to set the reasoning effort."
+            )
+            raise ValueError(msg)
+        return super()._get_request_payload(input_, stop=stop, **kwargs)
 
     def _resolve_model_profile(self) -> ModelProfile | None:
         return _get_default_model_profile(self.model_name) or None

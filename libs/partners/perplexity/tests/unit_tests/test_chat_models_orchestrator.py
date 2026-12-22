@@ -1,9 +1,11 @@
 """Unit tests for `ChatPerplexityOrchestrator`."""
 
+import json
 from types import TracebackType
 from typing import Any, Self
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from langchain_core.messages import AIMessageChunk
 from langchain_core.runnables import RunnableBinding
@@ -166,3 +168,93 @@ def test_stream_requests_usage() -> None:
     assert usage_metadata["input_tokens"] == 5
     assert usage_metadata["output_tokens"] == 1
     assert usage_metadata["total_tokens"] == 6
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"use_responses_api": True},
+        {"output_version": "responses/v1"},
+        {"use_previous_response_id": True},
+        {"reasoning": {"effort": "high"}},
+        {"include": ["reasoning.encrypted_content"]},
+        {"truncation": "auto"},
+        {"context_management": [{"type": "compaction"}]},
+    ],
+)
+def test_responses_api_options_raise(params: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="Chat Completions only"):
+        ChatPerplexityOrchestrator(api_key="test", **params)
+
+
+def test_use_responses_api_false_allowed() -> None:
+    model = ChatPerplexityOrchestrator(api_key="test", use_responses_api=False)
+    assert model._use_responses_api({}) is False
+
+
+def test_always_uses_chat_completions() -> None:
+    model = ChatPerplexityOrchestrator(api_key="test")
+    builtin_tool_payload = {"tools": [{"type": "web_search"}]}
+    assert model._use_responses_api(builtin_tool_payload) is False
+    payload = model._get_request_payload("Hello")
+    assert "messages" in payload
+    assert "input" not in payload
+
+
+@pytest.mark.parametrize("key", ["reasoning", "include", "previous_response_id"])
+def test_responses_api_call_kwargs_raise(key: str) -> None:
+    model = ChatPerplexityOrchestrator(api_key="test")
+    with pytest.raises(ValueError, match="Chat Completions only"):
+        model._get_request_payload("Hello", **{key: {"effort": "high"}})
+
+
+def test_responses_api_model_kwargs_raise() -> None:
+    model = ChatPerplexityOrchestrator(
+        api_key="test", model_kwargs={"text": {"verbosity": "low"}}
+    )
+    with pytest.raises(ValueError, match="Chat Completions only"):
+        model._get_request_payload("Hello")
+
+
+def test_invoke_posts_to_chat_completions() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": DEFAULT_MODEL,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Hi"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 5,
+                    "completion_tokens": 1,
+                    "total_tokens": 6,
+                },
+            },
+        )
+
+    model = ChatPerplexityOrchestrator(
+        api_key="test",
+        reasoning_effort="high",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    result = model.invoke("Hello")
+
+    assert result.content == "Hi"
+    assert len(requests) == 1
+    assert str(requests[0].url) == f"{DEFAULT_API_BASE}/chat/completions"
+    body = json.loads(requests[0].content)
+    assert body["model"] == DEFAULT_MODEL
+    assert body["reasoning_effort"] == "high"
+    assert body["messages"] == [{"role": "user", "content": "Hello"}]
+    assert "input" not in body
