@@ -622,7 +622,7 @@ def test_translate_responses_input_keeps_assistant_text_with_tool_calls() -> Non
 
 def test_to_responses_payload_marks_message_items_with_type() -> None:
     """Message items use the SDK's `message` union variant."""
-    llm = ChatPerplexity(model="openai/gpt-5", api_key="test")
+    llm = ChatPerplexity(model="openai/gpt-5.6-sol", api_key="test")
     payload = llm._to_responses_payload(
         [
             {"role": "system", "content": "Be concise."},
@@ -665,7 +665,9 @@ def test_to_responses_payload_marks_message_items_with_type() -> None:
 
 def test_to_responses_payload_flattens_tools_and_translates_messages() -> None:
     """End-to-end: `_to_responses_payload` flattens tools and translates tool turns."""
-    llm = ChatPerplexity(model="openai/gpt-5", api_key="test", use_responses_api=True)
+    llm = ChatPerplexity(
+        model="openai/gpt-5.6-sol", api_key="test", use_responses_api=True
+    )
     message_dicts: list[dict[str, Any]] = [
         {"role": "user", "content": "weather in Paris?"},
         {
